@@ -4,6 +4,7 @@
 # ------------------------------------------------------------
 # Runtime : PHP-FPM dijalankan & diawasi oleh PM2
 # Proxy   : Apache2 (mod_proxy_fcgi) → PHP-FPM 127.0.0.1:$VOLARY_FPM_PORT
+#           Vhost Apache dibuat MANUAL di server (build.sh tidak mengubah Apache).
 #
 # Pemakaian (di server, sebagai user deploy — BUKAN root):
 #   git pull && ./build.sh
@@ -16,8 +17,6 @@ SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="$SRC_DIR/.env"
 DOMAIN="volary.co.id"
 PM2_NAME="volary-php"
-VHOST="/etc/apache2/sites-available/${DOMAIN}.conf"
-CERT="/etc/letsencrypt/live/${DOMAIN}/fullchain.pem"
 
 step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m[PERINGATAN]\033[0m %s\n' "$*"; }
@@ -60,12 +59,10 @@ fi
 
 # ------------------------------------------------------------
 step "2/9 Cek kebutuhan server"
-for c in php rsync node pm2 apache2ctl sudo curl ss; do
+for c in php rsync node pm2 sudo curl; do
   command -v "$c" >/dev/null || die "'$c' belum terpasang."
 done
-for f in ecosystem.config.js deploy/apache/volary.co.id.conf; do
-  [[ -f "$SRC_DIR/$f" ]] || die "File $f tidak ada di $SRC_DIR (sudah di-commit, push & git pull?)."
-done
+[[ -f "$SRC_DIR/ecosystem.config.js" ]] || die "ecosystem.config.js tidak ada di $SRC_DIR (sudah git pull?)."
 php -r 'exit(PHP_VERSION_ID >= 70400 ? 0 : 1);' || die "Butuh PHP >= 7.4 (terpasang: $(php -r 'echo PHP_VERSION;'))."
 PHPV="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')"
 PHP_FPM_BIN="$(command -v "php-fpm$PHPV" || command -v php-fpm || ls "/usr/sbin/php-fpm$PHPV" 2>/dev/null || true)"
@@ -95,7 +92,7 @@ step "5/9 Menyalin file website ke $APP_DIR"
 # uploads/* (gambar dari admin) tidak pernah dihapus/ditimpa.
 rsync -a --delete --chmod=D755,F644 \
   --exclude='.git/' --exclude='.gitignore' --exclude='*.md' --exclude='*.sh' --exclude='*.sql' \
-  --exclude='deploy/' --exclude='/ecosystem.config.js' --exclude='.env*' --exclude='*.local' --exclude='.well-known/' \
+  --exclude='/ecosystem.config.js' --exclude='.env*' --exclude='*.local' --exclude='.well-known/' \
   --include='uploads/.htaccess' --exclude='uploads/*' \
   "$SRC_DIR"/ "$APP_DIR"/
 
@@ -163,47 +160,17 @@ systemctl is-enabled --quiet "pm2-$(id -un)" 2>/dev/null \
   || warn "PM2 belum auto-start saat reboot. Jalankan sekali: pm2 startup  (lalu jalankan perintah sudo yang ditampilkan)"
 
 # ------------------------------------------------------------
-step "9/9 Apache reverse proxy ($VHOST)"
-TMP_VHOST="$(mktemp)"
-sed -e "s#__APP_DIR__#$APP_DIR#g" -e "s#__FPM_PORT__#$FPM_PORT#g" -e "s#__DOMAIN__#$DOMAIN#g" \
-  "$SRC_DIR/deploy/apache/volary.co.id.conf" > "$TMP_VHOST"
-if ! sudo cmp -s "$TMP_VHOST" "$VHOST"; then
-  [[ -f "$VHOST" ]] && sudo cp "$VHOST" "$VHOST.bak"
-  sudo install -m 644 "$TMP_VHOST" "$VHOST"
-  echo "Vhost diperbarui."
-fi
-rm -f "$TMP_VHOST"
-# Server dipakai bersama project lain: pastikan reload Apache tidak gagal karena port bentrok
-# (reload yang gagal bind port bisa mematikan Apache untuk SEMUA situs).
-if ! systemctl is-active --quiet apache2 && ss -Hltn 'sport = :80' | grep -q .; then
-  die "Port 80 dipakai program lain (bukan Apache). Cek: sudo ss -ltnp 'sport = :80'"
-fi
-if ! sudo apache2ctl -M 2>/dev/null | grep -q ssl_module && ss -Hltn 'sport = :443' | grep -q .; then
-  die "Port 443 dipakai program lain & mod_ssl Apache belum aktif. Cek: sudo ss -ltnp 'sport = :443'"
-fi
-sudo a2enmod -q proxy proxy_fcgi headers rewrite expires ssl >/dev/null
-sudo a2ensite -q "$DOMAIN" >/dev/null
-if ! sudo apache2ctl configtest 2>&1 | grep -q 'Syntax OK'; then
-  sudo apache2ctl configtest || true
-  [[ -f "$VHOST.bak" ]] && sudo cp "$VHOST.bak" "$VHOST"
-  die "Konfigurasi Apache error — vhost lama dikembalikan."
-fi
-sudo systemctl reload-or-restart apache2   # reload graceful; juga memuat sertifikat baru bila ada
-
-# Health check: halaman + API (sekaligus menguji koneksi DB) lewat Apache lokal
-sleep 1
+step "9/9 Health check lewat Apache ($DOMAIN)"
+# Halaman + API (sekaligus menguji koneksi DB). Apache TIDAK diubah/di-reload oleh script ini.
 for path in / /api/content.php; do
   code="$(curl -sk -o /dev/null -w '%{http_code}' -L \
     --resolve "$DOMAIN:80:127.0.0.1" --resolve "$DOMAIN:443:127.0.0.1" "http://$DOMAIN$path" || true)"
-  [[ "$code" == "200" ]] || die "Health check $path → HTTP $code. Cek: pm2 logs $PM2_NAME, $DATA_DIR/logs/, /var/log/apache2/"
+  if [[ "$code" != "200" ]]; then
+    sudo apache2ctl -S 2>/dev/null | grep -qw "$DOMAIN" \
+      || die "Vhost Apache untuk $DOMAIN belum ada. Buat manual (DocumentRoot $APP_DIR, PHP → proxy:fcgi://127.0.0.1:$FPM_PORT), lalu jalankan ./build.sh lagi."
+    die "Health check $path → HTTP $code. Cek: pm2 logs $PM2_NAME, $DATA_DIR/logs/, /var/log/apache2/"
+  fi
   echo "$path → 200"
 done
 
-if [[ -f "$CERT" ]]; then
-  printf '\n\033[1;32mSELESAI.\033[0m https://%s (build %s)\n' "$DOMAIN" "$BUILD_ID"
-else
-  printf '\n\033[1;32mSELESAI (masih HTTP).\033[0m http://%s (build %s)\n' "$DOMAIN" "$BUILD_ID"
-  warn "Sertifikat HTTPS belum ada. Setelah DNS mengarah ke server ini, jalankan:"
-  echo "  sudo certbot certonly --webroot -w $APP_DIR -d $DOMAIN -d www.$DOMAIN --deploy-hook 'systemctl reload apache2'"
-  echo "  lalu jalankan ./build.sh lagi."
-fi
+printf '\n\033[1;32mSELESAI.\033[0m %s (build %s)\n' "$DOMAIN" "$BUILD_ID"
