@@ -60,8 +60,11 @@ fi
 
 # ------------------------------------------------------------
 step "2/9 Cek kebutuhan server"
-for c in php rsync node pm2 apache2ctl sudo curl; do
+for c in php rsync node pm2 apache2ctl sudo curl ss; do
   command -v "$c" >/dev/null || die "'$c' belum terpasang."
+done
+for f in ecosystem.config.js deploy/apache/volary.co.id.conf; do
+  [[ -f "$SRC_DIR/$f" ]] || die "File $f tidak ada di $SRC_DIR (sudah di-commit, push & git pull?)."
 done
 php -r 'exit(PHP_VERSION_ID >= 70400 ? 0 : 1);' || die "Butuh PHP >= 7.4 (terpasang: $(php -r 'echo PHP_VERSION;'))."
 PHPV="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')"
@@ -170,6 +173,14 @@ if ! sudo cmp -s "$TMP_VHOST" "$VHOST"; then
   echo "Vhost diperbarui."
 fi
 rm -f "$TMP_VHOST"
+# Server dipakai bersama project lain: pastikan reload Apache tidak gagal karena port bentrok
+# (reload yang gagal bind port bisa mematikan Apache untuk SEMUA situs).
+if ! systemctl is-active --quiet apache2 && ss -Hltn 'sport = :80' | grep -q .; then
+  die "Port 80 dipakai program lain (bukan Apache). Cek: sudo ss -ltnp 'sport = :80'"
+fi
+if ! sudo apache2ctl -M 2>/dev/null | grep -q ssl_module && ss -Hltn 'sport = :443' | grep -q .; then
+  die "Port 443 dipakai program lain & mod_ssl Apache belum aktif. Cek: sudo ss -ltnp 'sport = :443'"
+fi
 sudo a2enmod -q proxy proxy_fcgi headers rewrite expires ssl >/dev/null
 sudo a2ensite -q "$DOMAIN" >/dev/null
 if ! sudo apache2ctl configtest 2>&1 | grep -q 'Syntax OK'; then
@@ -177,7 +188,7 @@ if ! sudo apache2ctl configtest 2>&1 | grep -q 'Syntax OK'; then
   [[ -f "$VHOST.bak" ]] && sudo cp "$VHOST.bak" "$VHOST"
   die "Konfigurasi Apache error — vhost lama dikembalikan."
 fi
-sudo systemctl reload apache2   # reload graceful; juga memuat sertifikat baru bila ada
+sudo systemctl reload-or-restart apache2   # reload graceful; juga memuat sertifikat baru bila ada
 
 # Health check: halaman + API (sekaligus menguji koneksi DB) lewat Apache lokal
 sleep 1
